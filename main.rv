@@ -1,0 +1,70 @@
+// Port of Stockfish perft.h, with a timed command-line driver.
+// Copyright (C) 2004-2026 The Stockfish developers (see AUTHORS)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import std;
+import std.sys;
+import attacks;
+import position;
+import fen;
+import movegen;
+
+const i32 MaxMoves = 256, MaxPly = 246;
+Position pos;
+[MaxPly + 1]State history;
+
+fn u64 perft(*Position p, i32 depth) {
+    [MaxMoves]u16 moves, replies;
+    i32 n = generate(p, &moves[0]);
+    if (depth == 1)
+        return n as u64;
+    u64 nodes = 0;
+    for (i32 i = 0; i < n; i += 1) {
+        doMove(p, moves[i], &p.st[1]);
+        if (depth == 2)
+            nodes += generate(p, &replies[0]) as u64;
+        else
+            nodes += perft(p, depth - 1);
+        undoMove(p, moves[i]);
+    }
+    nodes
+}
+
+fn i64 now() {
+    i64 sec, ns;
+    if (clock_gettime(1, &sec, &ns) < 0)
+        return -1;
+    sec * 1000000000 + ns
+}
+
+fn isize main(isize argc, **u8 argv) {
+    if (argc != 3 && argc != 4)
+        return 2;
+    if argc == 4 {
+        *u8 flag = argv[3];
+        if (flag[0] != '9' || flag[1] != '6' || flag[2] != '0' || flag[3] != 0)
+            return 2;
+    }
+    i32 depth = 0;
+    for (isize i = 0; argv[2][i] != 0; i += 1) {
+        u8 ch = argv[2][i];
+        if (ch < '0' || ch > '9')
+            return 2;
+        depth = depth * 10 + (ch - '0') as i32;
+        if (depth > MaxPly)
+            return 2;
+    }
+    initAttacks();
+    pos.st = &history[0];
+    if (depth == 0 || !setFen(&pos, argv[1], argc == 4))
+        return 2;
+    setState(&pos);
+    i64 start = now();
+    u64 nodes = perft(&pos, depth);
+    i64 end = now();
+    if (start < 0 || end < start)
+        return 1;
+    printf("%u %d\n", nodes, end - start);
+    0
+}

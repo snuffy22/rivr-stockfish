@@ -1,0 +1,457 @@
+// Port of Stockfish position.cpp, position.h and zobrist.h.
+// Copyright (C) 2004-2026 The Stockfish developers (see AUTHORS)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import attacks;
+import std;
+import std.string;
+
+const i32 Pawn = 1, Knight = 2, Bishop = 3, Rook = 4, Queen = 5, King = 6;
+const i32 Promotion = 1, Ep = 2, Castle = 3, None = 64;
+const [7]i32 values = [0, 208, 781, 825, 1276, 2538, 0];
+
+pub struct State {
+    u64 materialKey, pawnKey, minorKey;
+    [2]u64 nonPawnKey;
+    [2]i32 material;
+    i32 rights, rule50, window, ep;
+    u64 key, checkers;
+    [2]u64 blockers, pinners;
+    [7]u64 checkSquares, threats;
+    i32 captured, repetition;
+    [32]u8 placement;
+}
+
+pub struct Position {
+    [64]u8 board;
+    [7]u64 pieces;
+    [2]u64 colors;
+    [16]i32 counts;
+    [64]i32 mask;
+    [4]i32 rook;
+    [4]u64 path;
+    i32 side;
+    *State st;
+    // Stockfish DirtyThreatList includes room for vector stores.
+    [96]u32 dirty;
+    i32 changed;
+    [2]u64 before, after;
+    i32 moved, fromSq, toSq, removed, removeSq, added, addSq;
+}
+
+[16][64]u64 psq;
+[8]u64 epKeys;
+[16]u64 castleKeys;
+
+fn u64 nextKey(*u64 seed) {
+    u64 s = *seed;
+    s ^= s >> 12;
+    s ^= s << 25;
+    s ^= s >> 27;
+    *seed = s;
+    (s * 2685821657736338717) << 1
+}
+
+fn initKeys() {
+    u64 seed = 1070372;
+    for (i32 pc = 1; pc < countof(psq); pc += 1) {
+        if ((pc & 7) == 0 || (pc & 7) > King)
+            continue;
+        for (i32 s = 0; s < countof(psq[pc]); s += 1)
+            psq[pc][s] = nextKey(&seed);
+    }
+    for (i32 i = 0; i < countof(epKeys); i += 1) {
+        psq[Pawn][56 + i] = 0;
+        psq[8 + Pawn][i] = 0;
+        epKeys[i] = nextKey(&seed);
+    }
+    for (i32 i = 0; i < countof(castleKeys); i += 1)
+        castleKeys[i] = nextKey(&seed);
+}
+
+fn i32 kingSq(*Position p, i32 c) {
+    lsb(p.pieces[King] & p.colors[c])
+}
+
+fn u64 pawnSources(*Position p, i32 s) {
+    ((pseudo(1, s) & p.colors[0]) | (pseudo(0, s) & p.colors[1])) & p.pieces[Pawn]
+}
+
+fn u64 sliders(*Position p, u64 bishops, u64 rooks) {
+    (bishops & (p.pieces[Bishop] | p.pieces[Queen])) | (rooks & (p.pieces[Rook] | p.pieces[Queen]))
+}
+
+pub fn u64 attackersTo(*Position p, i32 s, u64 occ) {
+    SliderAttacks pair = bothAttacks(s, occ);
+    sliders(p, pair.bishop, pair.rook) | pawnSources(p, s) |
+        (pseudo(Knight, s) & p.pieces[Knight]) | (pseudo(King, s) & p.pieces[King])
+}
+
+fn blockersFor(*Position p, i32 c) {
+    i32 king = kingSq(p, c);
+    u64 snipers = sliders(p, pseudo(Bishop, king), pseudo(Rook, king)) & p.colors[c ^ 1];
+    u64 occ = p.pieces[0] ^ snipers;
+    p.st.blockers[c] = 0;
+    p.st.pinners[c ^ 1] = 0;
+    while snipers != 0 {
+        i32 s = lsb(snipers);
+        snipers &= snipers - 1;
+        u64 b = between(king, s) & occ;
+        if b != 0 && (b & (b - 1)) == 0 {
+            p.st.blockers[c] |= b;
+            if ((b & p.colors[c]) != 0)
+                p.st.pinners[c ^ 1] |= bit(s);
+        }
+    }
+}
+
+fn extraBoards(*Position p) {
+    blockersFor(p, 0);
+    blockersFor(p, 1);
+    i32 them = p.side ^ 1, s = kingSq(p, them);
+    *State st = p.st;
+    st.checkSquares[Pawn] = pseudo(them, s);
+    st.checkSquares[Knight] = pseudo(Knight, s);
+    SliderAttacks pair = bothAttacks(s, p.pieces[0]);
+    st.checkSquares[Bishop] = pair.bishop;
+    st.checkSquares[Rook] = pair.rook;
+    st.checkSquares[Queen] = st.checkSquares[Bishop] | st.checkSquares[Rook];
+    st.checkSquares[King] = 0;
+    st.threats[0] = 0;
+}
+
+pub fn u64 threatsBy(*Position p) {
+    *State st = p.st;
+    if (st.threats[0] != 0)
+        return st.threats[0];
+    u64 occ = p.pieces[0] ^ bit(kingSq(p, p.side)), enemy = p.colors[p.side ^ 1];
+    st.threats[Pawn] = pawnAttacks(p.side ^ 1, p.pieces[Pawn] & enemy);
+    st.threats[0] = st.threats[Pawn];
+    for (i32 pt = Knight; pt <= King; pt += 1) {
+        u64 b = p.pieces[pt] & enemy, mask = 0;
+        while b != 0 {
+            mask |= attacks(pt, lsb(b), occ);
+            b &= b - 1;
+        }
+        st.threats[pt] = mask;
+        st.threats[0] |= mask;
+    }
+    st.threats[0]
+}
+
+fn packPieces(*Position p) {
+    for (i32 i = 0; i < countof(p.st.placement); i += sizeof(u64)) {
+        u64 a = *(&p.board[i] as *u64), b = *(&p.board[i + countof(p.st.placement)] as *u64);
+        *(&p.st.placement[i] as *u64) = a | (b << 4);
+    }
+}
+
+pub fn setState(*Position p) {
+    initKeys();
+    *State st = p.st;
+    st.checkers = attackersTo(p, kingSq(p, p.side), p.pieces[0]) & p.colors[p.side ^ 1];
+    extraBoards(p);
+    st.key = (p.side as u64) ^ castleKeys[st.rights];
+    if (st.ep != None)
+        st.key ^= epKeys[st.ep & 7];
+    for (i32 s = 0; s < countof(p.board); s += 1) {
+        i32 pc = p.board[s] as i32, pt = pc & 7, c = pc >> 3;
+        if (pc == 0)
+            continue;
+        st.key ^= psq[pc][s];
+        if pt == Pawn {
+            st.pawnKey ^= psq[pc][s];
+        } else {
+            st.nonPawnKey[c] ^= psq[pc][s];
+            st.material[c] += values[pt];
+            if (pt <= Bishop)
+                st.minorKey ^= psq[pc][s];
+        }
+    }
+    for (i32 pc = 1; pc < countof(p.counts); pc += 1)
+        if ((pc & 7) != 0)
+            for (i32 i = 0; i < p.counts[pc]; i += 1)
+                st.materialKey ^= psq[pc][8 + i];
+    packPieces(p);
+}
+
+fn addThreat(*Position p, bool add, i32 pc, i32 target, i32 from, i32 to) {
+    p.dirty[p.changed] = ((add as u32) << 31) | ((pc << 20 | target << 16 | to << 8 | from) as u32);
+    p.changed += 1;
+}
+
+fn updateThreats(*Position p, i32 pc, bool put, i32 s, bool rays, u64 skip) {
+    SliderAttacks pair = bothAttacks(s, p.pieces[0]);
+    u64 occ = p.pieces[0], bishops = pair.bishop, rooks = pair.rook;
+    u64 both = bishops | rooks, targets = occ ^ p.pieces[King],
+        sliding = sliders(p, bishops, rooks);
+    i32 pt = pc & 7;
+    u64 incoming = 0;
+    if pt != King {
+        u64 mask = targets;
+        if (pt == Pawn)
+            mask = p.pieces[Knight] | p.pieces[Rook];
+        else if (pt == Bishop || pt == Rook)
+            mask = p.pieces[Pawn] | p.pieces[Knight] | p.pieces[Bishop] | p.pieces[Rook];
+        u64 b = if (pt == Bishop) bishops else if (pt == Rook) rooks else if (pt ==
+            Queen) both else if (pt == Pawn) pseudo(pc >> 3, s) else pseudo(pt, s);
+        b &= mask;
+        incoming = pseudo(Knight, s) & p.pieces[Knight];
+        if (pt == Knight || pt == Rook)
+            incoming |= pawnSources(p, s);
+        while b != 0 {
+            i32 to = lsb(b);
+            b &= b - 1;
+            addThreat(p, put, pc, p.board[to] as i32, s, to);
+        }
+    }
+    if rays {
+        while sliding != 0 {
+            i32 src = lsb(sliding), slider = p.board[src] as i32;
+            sliding &= sliding - 1;
+            u64 ray = rayPass(src, s), discovered = ray & both & targets;
+            if discovered != 0 && (ray & skip) != skip {
+                i32 to = lsb(discovered), target = p.board[to] as i32;
+                if ((target & 7) != Queen || (slider & 7) == Queen)
+                    addThreat(p, !put, slider, target, src, to);
+            }
+            if (pt != King && (pt != Queen || (slider & 7) == Queen))
+                addThreat(p, put, slider, pc, src, s);
+        }
+    } else if pt != King {
+        incoming |= if (pt == Queen) sliding & p.pieces[Queen] else sliding;
+    }
+    while incoming != 0 {
+        i32 src = lsb(incoming);
+        incoming &= incoming - 1;
+        addThreat(p, put, p.board[src] as i32, pc, src, s);
+    }
+}
+
+pub fn putPiece(*Position p, i32 pc, i32 s) {
+    p.board[s] = pc as u8;
+    p.pieces[0] |= bit(s);
+    p.pieces[pc & 7] |= bit(s);
+    p.colors[pc >> 3] |= bit(s);
+    p.counts[pc] += 1;
+    p.counts[pc & 8] += 1;
+}
+
+fn removePiece(*Position p, i32 s, bool record) {
+    i32 pc = p.board[s] as i32;
+    if (record)
+        updateThreats(p, pc, false, s, true, ~0);
+    p.board[s] = 0;
+    p.pieces[0] ^= bit(s);
+    p.pieces[pc & 7] ^= bit(s);
+    p.colors[pc >> 3] ^= bit(s);
+    p.counts[pc] -= 1;
+    p.counts[pc & 8] -= 1;
+}
+
+fn movePiece(*Position p, i32 from, i32 to, bool record) {
+    i32 pc = p.board[from] as i32;
+    u64 mask = bit(from) | bit(to);
+    if (record)
+        updateThreats(p, pc, false, from, true, mask);
+    p.pieces[0] ^= mask;
+    p.pieces[pc & 7] ^= mask;
+    p.colors[pc >> 3] ^= mask;
+    p.board[from] = 0;
+    p.board[to] = pc as u8;
+    if (record)
+        updateThreats(p, pc, true, to, true, mask);
+}
+
+fn bool givesCheck(*Position p, i32 from, i32 to, i32 kind, i32 promoted) {
+    i32 them = p.side ^ 1;
+    u64 king = p.pieces[King] & p.colors[them];
+    if ((p.st.checkSquares[p.board[from] & 7] & bit(to)) != 0)
+        return true;
+    if ((p.st.blockers[them] & bit(from)) != 0)
+        return (line(from, to) & king) == 0 || kind == Castle;
+    if (kind == Promotion)
+        return (attacks(promoted, to, p.pieces[0] ^ bit(from)) & king) != 0;
+    if kind == Ep {
+        i32 cap = (to & 7) | (from & 56), s = lsb(king);
+        u64 occ = (p.pieces[0] ^ bit(from) ^ bit(cap)) | bit(to);
+        SliderAttacks pair = bothAttacks(s, occ);
+        return (sliders(p, pair.bishop, pair.rook) & p.colors[p.side]) != 0;
+    }
+    if kind == Castle {
+        i32 rto = p.side * 56 + if (to > from) 5 else 3;
+        return (p.st.checkSquares[Rook] & bit(rto)) != 0;
+    }
+    false
+}
+
+fn castle(*Position p, i32 from, i32 rook, bool forward) {
+    i32 base = p.side * 56, to = base + if (rook > from) 6 else 2;
+    i32 rto = base + if (rook > from) 5 else 3;
+    i32 king = p.side * 8 + King, pc = p.side * 8 + Rook;
+    // Chess960 allows the king and rook paths to overlap.
+    removePiece(p, if (forward) from else to, forward);
+    removePiece(p, if (forward) rook else rto, forward);
+    putPiece(p, king, if (forward) to else from);
+    if (forward)
+        updateThreats(p, king, true, to, true, ~0);
+    putPiece(p, pc, if (forward) rto else rook);
+    if forward {
+        updateThreats(p, pc, true, rto, true, ~0);
+        p.toSq = to;
+        p.removed = pc;
+        p.removeSq = rook;
+        p.added = pc;
+        p.addSq = rto;
+    }
+}
+
+pub fn doMove(*Position p, u16 encoded, *State st) {
+    i32 m = encoded as i32, from = (m >> 6) & 63, to = m & 63;
+    i32 kind = m >> 14, promoted = Knight + ((m >> 12) & 3);
+    i32 us = p.side, them = us ^ 1, push = if (us == 0) 8 else -8;
+    i32 pc = p.board[from] as i32, pt = pc & 7;
+    i32 captured = if (kind == Ep) them * 8 + Pawn else p.board[to] as i32;
+    bool check = givesCheck(p, from, to, kind, promoted);
+    *State prev = p.st;
+    p.st = st;
+    st.materialKey = prev.materialKey;
+    st.pawnKey = prev.pawnKey;
+    st.minorKey = prev.minorKey;
+    for (i32 c = 0; c < countof(p.colors); c += 1) {
+        st.nonPawnKey[c] = prev.nonPawnKey[c];
+        st.material[c] = prev.material[c];
+        p.before[c] = p.colors[c] & p.pieces[Pawn];
+    }
+    st.rule50 = prev.rule50 + 1;
+    st.window = prev.window + 1;
+    u64 key = prev.key ^ 1;
+    p.changed = 0;
+    p.moved = pc;
+    p.fromSq = from;
+    p.toSq = to;
+    p.addSq = None;
+    p.removeSq = None;
+    if kind == Castle {
+        castle(p, from, to, true);
+        u64 delta = psq[captured][to] ^ psq[captured][p.addSq];
+        key ^= delta;
+        st.nonPawnKey[us] ^= delta;
+        to = p.toSq;
+        captured = 0;
+    } else if captured != 0 {
+        i32 cap = to, victim = captured & 7;
+        if victim == Pawn {
+            if kind == Ep {
+                cap -= push;
+                removePiece(p, cap, true);
+            }
+            st.pawnKey ^= psq[captured][cap];
+        } else {
+            st.material[them] -= values[victim];
+            st.nonPawnKey[them] ^= psq[captured][cap];
+            if (victim <= Bishop)
+                st.minorKey ^= psq[captured][cap];
+        }
+        p.removed = captured;
+        p.removeSq = cap;
+        key ^= psq[captured][cap];
+        st.materialKey ^= psq[captured][8 + p.counts[captured] - ((kind != Ep) as i32)];
+        st.rule50 = 0;
+        st.window = 0;
+    }
+    u64 delta = psq[pc][from] ^ psq[pc][to];
+    key ^= delta;
+    if (prev.ep != None)
+        key ^= epKeys[prev.ep & 7];
+    st.ep = None;
+    st.rights = prev.rights & ~(p.mask[from] | p.mask[to]);
+    key ^= castleKeys[prev.rights] ^ castleKeys[st.rights];
+    i32 dest = pc;
+    if pt == Pawn {
+        if (from ^ to) == 16 {
+            i32 ep = to - push;
+            u64 pawns = pseudo(us, ep) & p.colors[them] & p.pieces[Pawn];
+            if pawns != 0 {
+                i32 king = kingSq(p, them);
+                u64 free = ~prev.blockers[them];
+                bool safe = (bit(from) & free) != 0 || (from & 7) == (king & 7);
+                if safe && (pawns & (free | line(ep, king))) != 0 {
+                    st.ep = ep;
+                    key ^= epKeys[ep & 7];
+                }
+            }
+        } else if kind == Promotion {
+            dest = us * 8 + promoted;
+            p.added = dest;
+            p.addSq = to;
+            p.toSq = None;
+            key ^= psq[dest][to];
+            st.materialKey ^= psq[dest][8 + p.counts[dest]] ^ psq[pc][7 + p.counts[pc]];
+            st.nonPawnKey[us] ^= psq[dest][to];
+            if (promoted <= Bishop)
+                st.minorKey ^= psq[dest][to];
+            st.material[us] += values[promoted];
+        }
+        st.pawnKey ^= delta;
+        st.rule50 = 0;
+        st.window = 0;
+    } else {
+        st.nonPawnKey[us] ^= delta;
+        if (pt <= Bishop)
+            st.minorKey ^= delta;
+    }
+    st.key = key;
+    p.side = them;
+    if kind != Castle {
+        if captured != 0 && kind != Ep {
+            removePiece(p, from, true);
+            removePiece(p, to, false);
+            updateThreats(p, captured, false, to, false, ~0);
+            putPiece(p, dest, to);
+            updateThreats(p, dest, true, to, false, ~0);
+        } else if pc == dest {
+            movePiece(p, from, to, true);
+        } else {
+            removePiece(p, from, true);
+            putPiece(p, dest, to);
+            updateThreats(p, dest, true, to, true, ~0);
+        }
+    }
+    st.captured = captured;
+    st.checkers = if (check) attackersTo(p, kingSq(p, them), p.pieces[0]) & p.colors[us] else 0;
+    extraBoards(p);
+    packPieces(p);
+    st.repetition = 0;
+    for (i32 i = 4; i <= st.window; i += 2) {
+        *State prior = &st[-i];
+        if prior.key == key && mem_eq(&st.placement[0], &prior.placement[0],
+                countof(st.placement)) {
+            st.repetition = if (prior.repetition != 0) -i else i;
+            break;
+        }
+    }
+    for (i32 c = 0; c < countof(p.colors); c += 1)
+        p.after[c] = p.colors[c] & p.pieces[Pawn];
+}
+
+pub fn undoMove(*Position p, u16 encoded) {
+    i32 m = encoded as i32, from = (m >> 6) & 63, to = m & 63, kind = m >> 14;
+    p.side ^= 1;
+    if kind == Promotion {
+        removePiece(p, to, false);
+        putPiece(p, p.side * 8 + Pawn, to);
+    }
+    if kind == Castle {
+        castle(p, from, to, false);
+    } else {
+        movePiece(p, to, from, false);
+        if p.st.captured != 0 {
+            if (kind == Ep)
+                to ^= 8;
+            putPiece(p, p.st.captured, to);
+        }
+    }
+    p.st = &p.st[-1];
+}

@@ -1,0 +1,168 @@
+// Port of Stockfish src/movegen.cpp (scalar move generation).
+// Copyright (C) 2004-2026 The Stockfish developers (see AUTHORS file)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import attacks;
+import position;
+
+const i32 CAPTURES = 0, QUIETS = 1, EVASIONS = 2;
+const i32 PROMOTION = 1 << 14, EN_PASSANT = 2 << 14, CASTLING = 3 << 14;
+const i32 PAWN = 1, KNIGHT = 2, BISHOP = 3, ROOK = 4, QUEEN = 5, KING = 6;
+const u64 FILE_A = 0x0101010101010101, FILE_H = 0x8080808080808080;
+
+inline fn u64 shift(u64 b, i32 dir) {
+    if (dir == 9 || dir == -7)
+        b &= ~FILE_H;
+    if (dir == 7 || dir == -9)
+        b &= ~FILE_A;
+    return if (dir > 0) b << dir else b >> -dir;
+}
+
+inline fn i32 splatPawns(*u16 moves, i32 n, i32 offset, u64 b) {
+    while b != 0 {
+        i32 to = lsb(b);
+        b &= b - 1;
+        moves[n] = ((to - offset) << 6 | to) as u16;
+        n += 1;
+    }
+    return n;
+}
+
+inline fn i32 splatMoves(*u16 moves, i32 n, i32 from, u64 b) {
+    while b != 0 {
+        moves[n] = (from << 6 | lsb(b)) as u16;
+        b &= b - 1;
+        n += 1;
+    }
+    return n;
+}
+
+fn i32 promotions(*u16 moves, i32 n, i32 mode, i32 dir, bool enemy, u64 b) {
+    while b != 0 {
+        i32 to = lsb(b), encoded = PROMOTION | (to - dir) << 6 | to;
+        b &= b - 1;
+        if mode == CAPTURES || mode == EVASIONS {
+            moves[n] = (encoded | (QUEEN - KNIGHT) << 12) as u16;
+            n += 1;
+        }
+        if (mode == CAPTURES && enemy) || (mode == QUIETS && !enemy) || mode == EVASIONS {
+            moves[n] = (encoded | (ROOK - KNIGHT) << 12) as u16;
+            moves[n + 1] = (encoded | (BISHOP - KNIGHT) << 12) as u16;
+            moves[n + 2] = encoded as u16;
+            n += 3;
+        }
+    }
+    return n;
+}
+
+fn i32 generatePawns(*Position p, *u16 moves, i32 n, i32 mode, i32 us, i32 king, u64 target) {
+    u64 rank7 = if (us == 0) 0xff000000000000 else 0xff00;
+    u64 rank3 = if (us == 0) 0xff0000 else 0xff0000000000;
+    i32 up = if (us == 0) 8 else -8, right = if (us == 0) 9 else -9, left = if (us == 0) 7 else -7;
+    u64 empty = ~p.pieces[0], enemies = if (mode == EVASIONS) p.st.checkers else p.colors[us ^ 1];
+    u64 pinned = p.st.blockers[us], pawns = p.pieces[PAWN] & p.colors[us];
+    u64 on7 = pawns & rank7, other = pawns & ~rank7;
+    u64 pushable = ~pinned | FILE_A << (king & 7);
+    u64 canLeft = ~pinned | antiDiag(king), canRight = ~pinned | diag(king);
+
+    if mode != CAPTURES {
+        u64 single = shift(other & pushable, up) & empty;
+        u64 doublePush = shift(single & rank3, up) & empty;
+        if mode == EVASIONS {
+            single &= target;
+            doublePush &= target;
+        }
+        n = splatPawns(moves, n, up, single);
+        n = splatPawns(moves, n, up + up, doublePush);
+    }
+
+    if on7 != 0 {
+        u64 b1 = shift(on7 & canRight, right) & enemies, b2 = shift(on7 & canLeft, left) & enemies;
+        u64 b3 = shift(on7 & pushable, up) & empty;
+        if (mode == EVASIONS)
+            b3 &= target;
+        n = promotions(moves, n, mode, right, true, b1);
+        n = promotions(moves, n, mode, left, true, b2);
+        n = promotions(moves, n, mode, up, false, b3);
+    }
+
+    if mode != QUIETS {
+        n = splatPawns(moves, n, right, shift(other & canRight, right) & enemies);
+        n = splatPawns(moves, n, left, shift(other & canLeft, left) & enemies);
+        i32 ep = p.st.ep;
+        if ep != 64 {
+            u64 b = other & ((canRight & shift(bit(ep), -right)) |
+                (canLeft & shift(bit(ep), -left)));
+            while b != 0 {
+                moves[n] = (EN_PASSANT | lsb(b) << 6 | ep) as u16;
+                b &= b - 1;
+                n += 1;
+            }
+        }
+    }
+    return n;
+}
+
+fn i32 generatePiece(*Position p, *u16 moves, i32 n, i32 pt, i32 king, u64 target) {
+    u64 pinned = p.st.blockers[p.side], ours = p.colors[p.side] & p.pieces[pt];
+    u64 bb = ours & ~pinned;
+    while bb != 0 {
+        i32 from = lsb(bb);
+        bb &= bb - 1;
+        n = splatMoves(moves, n, from, attacks(pt, from, p.pieces[0]) & target);
+    }
+
+    if pt != KNIGHT {
+        bb = ours & pinned;
+        while bb != 0 {
+            i32 from = lsb(bb);
+            bb &= bb - 1;
+            u64 b = attacks(pt, from, p.pieces[0]) & target;
+            n = splatMoves(moves, n, from, b & line(king, from));
+        }
+    }
+    return n;
+}
+
+fn i32 generateMode(*Position p, *u16 moves, i32 n, i32 mode) {
+    i32 us = p.side, king = lsb(p.pieces[KING] & p.colors[us]);
+    u64 checkers = p.st.checkers, target = 0;
+
+    // Only the king can move in double check.
+    if mode != EVASIONS || (checkers & (checkers - 1)) == 0 {
+        target = if (mode == EVASIONS) between(king, lsb(checkers)) else if (mode ==
+            CAPTURES) p.colors[us ^ 1] else ~p.pieces[0];
+        n = generatePawns(p, moves, n, mode, us, king, target);
+        n = generatePiece(p, moves, n, KNIGHT, king, target);
+        n = generatePiece(p, moves, n, BISHOP, king, target);
+        n = generatePiece(p, moves, n, ROOK, king, target);
+        n = generatePiece(p, moves, n, QUEEN, king, target);
+    }
+
+    if (mode == EVASIONS)
+        target = ~p.colors[us];
+    u64 b = attacks(KING, king, 0) & target;
+    if (b != 0)
+        n = splatMoves(moves, n, king, b & ~threatsBy(p));
+
+    if mode == QUIETS && (p.st.rights & (3 << (2 * us))) != 0 {
+        for (i32 i = 2 * us; i < 2 * us + 2; i += 1) {
+            if ((p.st.rights & (1 << i)) == 0 || (p.path[i] & p.pieces[0]) != 0)
+                continue;
+            i32 rook = p.rook[i], to = us * 56 + (if (rook > king) 6 else 2);
+            if (between(king, to) & threatsBy(p)) == 0 && (p.st.blockers[us] & bit(rook)) == 0 {
+                moves[n] = (CASTLING | king << 6 | rook) as u16;
+                n += 1;
+            }
+        }
+    }
+    return n;
+}
+
+pub fn i32 generate(*Position p, *u16 moves) {
+    if (p.st.checkers != 0)
+        return generateMode(p, moves, 0, EVASIONS);
+    i32 n = generateMode(p, moves, 0, CAPTURES);
+    return generateMode(p, moves, n, QUIETS);
+}

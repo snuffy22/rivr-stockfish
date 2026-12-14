@@ -1,0 +1,148 @@
+// Port of Stockfish attacks.cpp, attacks.h and bitboard.h.
+// Copyright (C) 2004-2026 The Stockfish developers (see AUTHORS)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+const i32 Files = 8, Squares = Files * Files, RankPatterns = 1 << (Files - 2);
+const i32 Knight = 2, Bishop = 3, Rook = 4, Queen = 5, King = 6;
+const u64 FileA = 0x0101010101010101, FileH = FileA << 7;
+
+struct DualMagic {
+    u64 maskDiag, maskAntidiag, maskFile, square;
+}
+
+[Squares]DualMagic magics;
+[RankPatterns][Files]u8 rankAttacks;
+[King + 1][Squares]u64 pseudoAttacks;
+[Squares][Squares]u64 lines, segments, inverseRayPass;
+
+pub fn u64 bit(i32 sq) {
+    1 as u64 << (sq as u64)
+}
+
+pub fn i32 lsb(u64 b) {
+    ctz(b) as i32
+}
+
+pub fn u64 pawnAttacks(i32 color, u64 pawns) {
+    if (color == 0)
+        return ((pawns & ~FileA) << 7) | ((pawns & ~FileH) << 9);
+    ((pawns & ~FileH) >> 7) | ((pawns & ~FileA) >> 9)
+}
+
+pub fn u64 pseudo(i32 pt, i32 sq) {
+    pseudoAttacks[pt][sq]
+}
+
+pub fn u64 diag(i32 sq) {
+    magics[sq].maskDiag
+}
+
+pub fn u64 antiDiag(i32 sq) {
+    magics[sq].maskAntidiag
+}
+
+pub fn u64 line(i32 a, i32 b) {
+    lines[a][b]
+}
+
+pub fn u64 between(i32 a, i32 b) {
+    segments[a][b]
+}
+
+pub fn u64 rayPass(i32 a, i32 b) {
+    inverseRayPass[b][a]
+}
+
+// Hyperbola quintessence. Each ray mask excludes the origin square.
+fn u64 hyperbola(u64 occupied, u64 mask, u64 square) {
+    u64 o = occupied & mask;
+    ((o - square) ^ bswap(bswap(o) - bswap(square))) & mask
+}
+
+pub struct SliderAttacks {
+    u64 bishop, rook;
+}
+
+pub inline fn SliderAttacks bothAttacks(i32 sq, u64 occ) {
+    *DualMagic m = &magics[sq];
+    u64 shift = (sq & 56) as u64, occ6 = ((occ >> shift) & 0x7e) >> 1;
+    u64 rank = rankAttacks[occ6][sq & 7] as u64 << shift;
+    u64 bishop = hyperbola(occ, m.maskDiag, m.square) | hyperbola(occ, m.maskAntidiag, m.square);
+    u64 rook = hyperbola(occ, m.maskFile, m.square) | rank;
+    SliderAttacks pair = { bishop, rook };
+    pair
+}
+
+pub inline fn u64 attacks(i32 pt, i32 sq, u64 occ) {
+    SliderAttacks pair = bothAttacks(sq, occ);
+    u64 bishop = pair.bishop, rook = pair.rook;
+    if (pt == Bishop)
+        return bishop;
+    if (pt == Rook)
+        return rook;
+    if (pt == Queen)
+        return bishop | rook;
+    pseudo(pt, sq)
+}
+
+fn u64 destination(i32 sq, i32 step) {
+    i32 to = sq + step, delta = (sq & 7) - (to & 7);
+    if (to < 0 || to >= Squares || delta < -2 || delta > 2)
+        return 0;
+    bit(to)
+}
+
+fn u64 ray(i32 sq, i32 step, u64 occupied) {
+    u64 result = 0, dest = destination(sq, step);
+    while dest != 0 {
+        result |= dest;
+        if ((occupied & dest) != 0)
+            break;
+        sq += step;
+        dest = destination(sq, step);
+    }
+    result
+}
+
+const []i32 knightSteps = [-17, -15, -10, -6, 6, 10, 15, 17];
+const []i32 kingSteps = [-9, -8, -7, -1, 1, 7, 8, 9];
+
+pub fn initAttacks() {
+    for (i32 occ = 0; occ < RankPatterns; occ += 1) {
+        for (i32 file = 0; file < Files; file += 1) {
+            u64 occupied = occ as u64 << 1;
+            rankAttacks[occ][file] = (ray(file, 1, occupied) | ray(file, -1, occupied)) as u8;
+        }
+    }
+
+    for (i32 sq = 0; sq < Squares; sq += 1) {
+        *DualMagic m = &magics[sq];
+        m.maskDiag = ray(sq, 9, 0) | ray(sq, -9, 0);
+        m.maskAntidiag = ray(sq, 7, 0) | ray(sq, -7, 0);
+        m.maskFile = (FileA << ((sq & 7) as u64)) ^ bit(sq);
+        m.square = bit(sq);
+        pseudoAttacks[0][sq] = pawnAttacks(0, bit(sq));
+        pseudoAttacks[1][sq] = pawnAttacks(1, bit(sq));
+        for (isize i = 0; i < countof(knightSteps); i += 1)
+            pseudoAttacks[Knight][sq] |= destination(sq, knightSteps[i]);
+        for (isize i = 0; i < countof(kingSteps); i += 1)
+            pseudoAttacks[King][sq] |= destination(sq, kingSteps[i]);
+        pseudoAttacks[Bishop][sq] = m.maskDiag | m.maskAntidiag;
+        pseudoAttacks[Rook][sq] = m.maskFile | ray(sq, 1, 0) | ray(sq, -1, 0);
+        pseudoAttacks[Queen][sq] = pseudo(Bishop, sq) | pseudo(Rook, sq);
+    }
+
+    u64 all = ~0 as u64;
+    for (i32 a = 0; a < Squares; a += 1) {
+        for (i32 b = 0; b < Squares; b += 1) {
+            for (i32 pt = Bishop; pt <= Rook; pt += 1)
+                if ((pseudo(pt, a) & bit(b)) != 0)
+                    lines[a][b] = (pseudo(pt, a) & pseudo(pt, b)) | bit(a) | bit(b);
+            u64 span = (all << (a as u64)) ^ (all << (b as u64));
+            segments[a][b] = (line(a, b) & span & ~bit(a)) | bit(b);
+            u64 beyond = if (b > a) all << ((a + 1) as u64) else bit(a) - 1;
+            inverseRayPass[b][a] = line(a, b) & beyond;
+        }
+    }
+}
